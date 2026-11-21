@@ -26,6 +26,9 @@ public class Batalha {
     private Inimigo i;
     private int progresso;
 
+    // posição do último inimigo na fila (Boss 3 - Fase 2)
+    private static final int ULTIMO_INIMIGO = 9;
+
     private int turno = 1;
     private int hab3G = -1;
     private int hab1L = -1;
@@ -69,12 +72,14 @@ public class Batalha {
                 j.melhoraATK(-5);
             }
 
-            String itemGanho = j.ganharItemAleatorio();
+            // Não ganha item ao derrotar o último inimigo (Boss 3 - Fase 2)
+            boolean ultimoInimigo = (progresso >= ULTIMO_INIMIGO);
+            String itemGanho = ultimoInimigo ? null : j.ganharItemAleatorio();
             mensagem += "\n" + i.getNome() + " foi derrotado!";
             aoAtualizarUI.run();
 
             FXGL.getDialogService().showMessageBox(
-                "Vitória!\nVocê ganhou 1x " + itemGanho + "!",
+                (itemGanho == null) ? "Vitória!" : "Vitória!\nVocê ganhou 1x " + itemGanho + "!",
                 () -> {
                     if (i.isBoss() && j.getBossesDerrotados() < 3) {
                         j.incrementarBossesDerrotados();
@@ -263,7 +268,7 @@ public class Batalha {
             if (j.getClasse() == 1) {
                 if (j.getMP() >= 6) {
                     int danoOriginal = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-                    danoi = i.atkEspecial(turno) ? i.getATK() : i.getATK() / 4;
+                    danoi = i.atkEspecial(turno) ? i.getATK()/2 : i.getATK() / 4;
                     int danoBloqueado = danoOriginal - danoi;
 
                     j.receberDano(danoi);
