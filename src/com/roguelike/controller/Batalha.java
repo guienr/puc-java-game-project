@@ -1,89 +1,191 @@
 package com.roguelike.controller;
 
-import com.almasb.fxgl.dsl.FXGL;
-import com.almasb.fxgl.entity.Entity;
-import com.roguelike.entity.PersonagemComponent;
+import com.roguelike.model.Base;
+import com.roguelike.model.ContextoBatalha;
 import com.roguelike.model.Inimigo;
 import com.roguelike.model.Jogador;
-import com.roguelike.model.PowerUp;
-import javafx.geometry.Pos;
-import javafx.scene.control.Button;
-import javafx.scene.layout.HBox;
-import javafx.scene.layout.StackPane;
-import javafx.scene.layout.VBox;
-import javafx.scene.paint.Color;
-import javafx.scene.shape.Circle;
-import javafx.scene.text.Font;
-import javafx.scene.text.FontWeight;
-import javafx.scene.text.Text;
-import javafx.scene.text.TextAlignment;
 
-import java.util.List;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
-public class Batalha {
+// Regras de uma luta entre o herói e um inimigo. Não monta nenhuma tela:
+// avisa a Main pelos callbacks (aoVencer, aoPerder, aoAtualizarUI).
+public class Batalha implements ContextoBatalha {
+
+    // posição do último inimigo na fila (Boss 3 - Fase 2)
+    private static final int ULTIMO_INIMIGO = 9;
+    // progresso mínimo (inimigos derrotados) para liberar as habilidades 3 e 4
+    private static final int PROGRESSO_HAB3 = 2; // depois do Boss 1
+    private static final int PROGRESSO_HAB4 = 5; // depois do Boss 2
+
+    private static final String SEM_MP = "[!] MP insuficiente para usar esta habilidade!";
 
     private Jogador j;
     private Inimigo i;
     private int progresso;
 
     private int turno = 1;
-    private int hab3G = -1;
-    private int hab1L = -1;
     private String mensagem;
 
-    private Runnable aoVencer;
+    private Consumer<String> aoVencer; // recebe o item ganho (null se não ganhou)
     private Runnable aoPerder;
     private Runnable aoAtualizarUI;
 
-    public Batalha(Entity entidadeJogador, Entity entidadeInimigo, int progresso,
-                   Runnable aoVencer, Runnable aoPerder, Runnable aoAtualizarUI) {
-        this.j = entidadeJogador.getComponent(PersonagemComponent.class).getJogador();
-        this.i = entidadeInimigo.getComponent(PersonagemComponent.class).getInimigo();
+    public Batalha(Jogador jogador, Inimigo inimigo, int progresso,
+                   Consumer<String> aoVencer, Runnable aoPerder, Runnable aoAtualizarUI) {
+        this.j = jogador;
+        this.i = inimigo;
         this.progresso = progresso;
         this.aoVencer = aoVencer;
         this.aoPerder = aoPerder;
         this.aoAtualizarUI = aoAtualizarUI;
         this.mensagem = "Batalha contra " + i.getNome() + " iniciada!";
+        j.aoIniciarLuta();
     }
 
-    private void verificarBuffGuerreiroInicio() {
-        if (j.getClasse() == 1 && hab3G == 4) {
-            j.melhoraATK(5);
-            hab3G--;
-        }
-        if (hab3G == 0) {
-            j.melhoraATK(-5);
-            hab3G--;
-        }
+    // ================= Ações do jogador (chamadas pela Main) =================
+
+    public void atacar() {
+        j.aoIniciarAcao();
+        int atk = j.getATK();
+        rodada(() -> golpe(atk));
     }
 
-    private void finalizarAcao(boolean avancarTurno) {
-        if (avancarTurno) {
-            hab3G--;
-            turno++;
+    public void usarHabilidade(int opcao) {
+        j.aoIniciarAcao();
+
+        if (opcao == 3 && progresso < PROGRESSO_HAB3) {
+            acaoSemTurno("[!] Habilidade 3 bloqueada! Derrote o Boss 1 para desbloquear.");
+            return;
+        }
+        if (opcao == 4 && progresso < PROGRESSO_HAB4) {
+            acaoSemTurno("[!] Habilidade 4 bloqueada! Derrote o Boss 2 para desbloquear.");
+            return;
         }
 
-        if (!i.Vivo()) {
-            // Se a luta acabar com o buff do Guerreiro (Grito de Guerra) ativo, remove o bônus temporário
-            if (j.getClasse() == 1 && hab3G >= 0 && hab3G < 4) {
-                j.melhoraATK(-5);
+        // Polimorfismo: cada classe (Guerreiro, Ladino, Mago) sabe executar suas habilidades
+        j.usarHabilidade(opcao, this);
+    }
+
+    public void usarItem(int opcao) {
+        j.aoIniciarAcao();
+
+        if (opcao == 1) {
+            if (!j.verificaPocHP()) {
+                acaoSemTurno("[!] Não possui Poções de HP!");
+            } else if (j.getHP() >= j.getHPMax()) {
+                acaoSemTurno("[!] Não é possível usar a Poção de HP pois a vida já está cheia!");
+            } else {
+                rodada(() -> {
+                    j.usaPocHP();
+                    return j.getNome() + " usou Poção de HP e curou " + Jogador.CURA_POCAO_HP + " de HP!";
+                });
             }
+        } else if (opcao == 2) {
+            if (!j.verificaPocMP()) {
+                acaoSemTurno("[!] Não possui Poções de MP!");
+            } else if (j.getMP() >= j.getMPMax()) {
+                acaoSemTurno("[!] Não é possível usar a Poção de MP pois a mana já está cheia!");
+            } else {
+                rodada(() -> {
+                    j.usaPocMP();
+                    return j.getNome() + " usou Poção de MP e recuperou " + Jogador.MP_POCAO_MP + " de MP!";
+                });
+            }
+        } else if (opcao == 3) {
+            if (!j.verificaBomba()) {
+                acaoSemTurno("[!] Não possui Bombas!");
+            } else {
+                // A Bomba atordoa: causa dano fixo e o inimigo perde o turno (não revida)
+                j.usaBomba();
+                j.consumirAcaoExtra();
+                i.receberDano(Jogador.DANO_BOMBA);
+                terminarTurno(j.getNome() + " usou Bomba!\n" + i.getNome() + " recebeu "
+                        + Jogador.DANO_BOMBA + " de dano e perdeu o turno!");
+            }
+        }
+    }
 
-            String itemGanho = j.ganharItemAleatorio();
+    // ================= Regras da rodada (ContextoBatalha) =================
+
+    // Rodada padrão: quem tiver mais velocidade age primeiro (empate favorece o jogador).
+    // Com uma ação extra (Ataque Duplo do Ladino), o jogador age primeiro e o inimigo não revida.
+    @Override
+    public void rodada(Supplier<String> acaoJogador) {
+        boolean acaoExtra = j.temAcaoExtra();
+
+        if (acaoExtra || j.getVelocidade() >= i.getVelocidade()) {
+            String textoJogador = acaoJogador.get();
+            if (!i.Vivo()) {
+                acaoSemTurno(textoJogador);
+            } else if (acaoExtra) {
+                j.consumirAcaoExtra();
+                acaoSemTurno(textoJogador + " (Ação extra consumida)");
+            } else {
+                terminarTurno(textoJogador + "\n" + inimigoAtaca());
+            }
+        } else {
+            String textoInimigo = inimigoAtaca();
+            if (!j.Vivo()) {
+                acaoSemTurno(textoInimigo);
+            } else {
+                terminarTurno(textoInimigo + "\n" + acaoJogador.get());
+            }
+        }
+    }
+
+    @Override
+    public boolean temMP(int custo) {
+        if (j.getMP() >= custo) return true;
+        acaoSemTurno(SEM_MP);
+        return false;
+    }
+
+    // Chefes dão dano dobrado a cada 3 turnos.
+    @Override
+    public int danoDoInimigo() {
+        return i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
+    }
+
+    @Override
+    public String inimigoAtaca() {
+        int dano = danoDoInimigo();
+        j.receberDano(dano);
+        return textoDano(j, dano);
+    }
+
+    @Override
+    public String golpe(int dano) {
+        i.receberDano(dano);
+        return textoDano(i, dano);
+    }
+
+    private String textoDano(Base alvo, int dano) {
+        return alvo.getNome() + " recebeu " + dano + " de dano!";
+    }
+
+    @Override
+    public void terminarTurno(String texto) {
+        mensagem = texto;
+        j.aoTerminarTurno();
+        turno++;
+        verificarFimDaLuta();
+    }
+
+    @Override
+    public void acaoSemTurno(String texto) {
+        mensagem = texto;
+        verificarFimDaLuta();
+    }
+
+    private void verificarFimDaLuta() {
+        if (!i.Vivo()) {
+            j.aoVencerLuta();
+            // Não ganha item ao derrotar o último inimigo (Boss 3 - Fase 2)
+            String itemGanho = (progresso >= ULTIMO_INIMIGO) ? null : j.ganharItemAleatorio();
             mensagem += "\n" + i.getNome() + " foi derrotado!";
             aoAtualizarUI.run();
-
-            FXGL.getDialogService().showMessageBox(
-                "Vitória!\nVocê ganhou 1x " + itemGanho + "!",
-                () -> {
-                    if (i.isBoss() && j.getBossesDerrotados() < 3) {
-                        j.incrementarBossesDerrotados();
-                        mostrarTelaPowerUp();
-                    } else {
-                        aoVencer.run();
-                    }
-                }
-            );
+            aoVencer.accept(itemGanho);
         } else if (!j.Vivo()) {
             aoAtualizarUI.run();
             aoPerder.run();
@@ -92,448 +194,17 @@ public class Batalha {
         }
     }
 
-    private void mostrarTelaPowerUp() {
-        List<PowerUp> opcoes = PowerUp.sortearOpcoes(j);
+    // ================= Consultas =================
 
-        StackPane overlay = new StackPane();
-        overlay.setPrefSize(FXGL.getAppWidth(), FXGL.getAppHeight());
-        overlay.setStyle("-fx-background-color: rgba(25, 25, 25, 0.96);");
-
-        Circle portalExterno = new Circle(45, Color.DODGERBLUE);
-        Circle portalInterno = new Circle(25, Color.rgb(10, 20, 40));
-        StackPane portal = new StackPane(portalExterno, portalInterno);
-
-        Text titulo = new Text("Selecione uma habilidade");
-        titulo.setFill(Color.WHITE);
-        titulo.setFont(Font.font("Consolas", FontWeight.BOLD, 26));
-
-        HBox boxBotoes = new HBox(25);
-        boxBotoes.setAlignment(Pos.CENTER);
-
-        for (PowerUp pu : opcoes) {
-            Button btn = new Button(pu.getNome() + "\n\n" + pu.getDescricao());
-            btn.setPrefSize(220, 130);
-            btn.setWrapText(true);
-            btn.setTextAlignment(TextAlignment.CENTER);
-            btn.setStyle(
-                "-fx-background-color: #111111; " +
-                "-fx-text-fill: #00d4ff; " +
-                "-fx-font-family: 'Consolas'; " +
-                "-fx-font-size: 14px; " +
-                "-fx-font-weight: bold; " +
-                "-fx-border-color: #0088ff; " +
-                "-fx-border-width: 2px; " +
-                "-fx-border-radius: 8px; " +
-                "-fx-background-radius: 8px; " +
-                "-fx-cursor: hand;"
-            );
-
-            btn.setOnAction(e -> {
-                pu.aplicar(j);
-                j.registrarPowerUp(pu.getId());
-                FXGL.getGameScene().removeUINode(overlay);
-                aoAtualizarUI.run();
-                aoVencer.run();
-            });
-
-            boxBotoes.getChildren().add(btn);
-        }
-
-        VBox layoutCentral = new VBox(35, portal, titulo, boxBotoes);
-        layoutCentral.setAlignment(Pos.CENTER);
-        overlay.getChildren().add(layoutCentral);
-
-        FXGL.getGameScene().addUINode(overlay);
-    }
-
-    public void atacar() {
-        verificarBuffGuerreiroInicio();
-        int valorj;
-        int danoi;
-
-        if (j.getVelocidade() >= i.getVelocidade() || hab1L == 1) {
-            i.receberDano(j.getATK());
-            valorj = j.getATK();
-            if (!i.Vivo()) {
-                mensagem = i.getNome() + " recebeu " + valorj + " de dano!";
-                finalizarAcao(false);
-                return;
-            }
-            if (hab1L == 1) {
-                mensagem = i.getNome() + " recebeu " + valorj + " de dano! (Ação extra consumida)";
-                hab1L--;
-                finalizarAcao(false);
-                return;
-            }
-            danoi = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-            j.receberDano(danoi);
-            mensagem = i.getNome() + " recebeu " + valorj + " de dano!\n" + j.getNome() + " recebeu " + danoi + " de dano!";
-        } else {
-            danoi = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-            j.receberDano(danoi);
-            if (!j.Vivo()) {
-                mensagem = j.getNome() + " recebeu " + danoi + " de dano!";
-                finalizarAcao(false);
-                return;
-            }
-            i.receberDano(j.getATK());
-            valorj = j.getATK();
-            mensagem = j.getNome() + " recebeu " + danoi + " de dano!\n" + i.getNome() + " recebeu " + valorj + " de dano!";
-        }
-        finalizarAcao(true);
-    }
-
-    public void usarHabilidade(int opcao) {
-        verificarBuffGuerreiroInicio();
-        int valorj;
-        int danoi;
-        boolean acao = false;
-
-        if (opcao == 1) {
-            if (j.getClasse() == 1) {
-                if (j.getMP() >= 5) {
-                    valorj = (int) (j.getATK() * 1.5);
-                    if (j.getVelocidade() >= i.getVelocidade()) {
-                        j.habilidade1(j.getClasse(), i);
-                        if (!i.Vivo()) {
-                            mensagem = i.getNome() + " recebeu " + valorj + " de dano!";
-                            finalizarAcao(false);
-                            return;
-                        }
-                        danoi = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-                        j.receberDano(danoi);
-                        mensagem = i.getNome() + " recebeu " + valorj + " de dano!\n" + j.getNome() + " recebeu " + danoi + " de dano!";
-                    } else {
-                        danoi = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-                        j.receberDano(danoi);
-                        if (!j.Vivo()) {
-                            mensagem = j.getNome() + " recebeu " + danoi + " de dano!";
-                            finalizarAcao(false);
-                            return;
-                        }
-                        j.habilidade1(j.getClasse(), i);
-                        mensagem = j.getNome() + " recebeu " + danoi + " de dano!\n" + i.getNome() + " recebeu " + valorj + " de dano!";
-                    }
-                    acao = true;
-                } else {
-                    mensagem = "[!] MP insuficiente para usar esta habilidade!";
-                }
-            } else if (j.getClasse() == 2) {
-                if (j.getMP() >= 5) {
-                    if (hab1L < 0) {
-                        hab1L = 1;
-                        j.perdeMP(5);
-                        mensagem = "Ataque Duplo ativado! " + j.getNome() + " possui duas ações neste turno.";
-                    } else {
-                        mensagem = "[!] Habilidade indisponível no momento!";
-                    }
-                } else {
-                    mensagem = "[!] MP insuficiente para usar esta habilidade!";
-                }
-            } else if (j.getClasse() == 3) {
-                if (j.getMP() >= 8) {
-                    valorj = j.getATK() * 2;
-                    if (j.getVelocidade() >= i.getVelocidade()) {
-                        j.habilidade1(j.getClasse(), i);
-                        if (!i.Vivo()) {
-                            mensagem = i.getNome() + " recebeu " + valorj + " de dano!";
-                            finalizarAcao(false);
-                            return;
-                        }
-                        danoi = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-                        j.receberDano(danoi);
-                        mensagem = i.getNome() + " recebeu " + valorj + " de dano!\n" + j.getNome() + " recebeu " + danoi + " de dano!";
-                    } else {
-                        danoi = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-                        j.receberDano(danoi);
-                        if (!j.Vivo()) {
-                            mensagem = j.getNome() + " recebeu " + danoi + " de dano!";
-                            finalizarAcao(false);
-                            return;
-                        }
-                        j.habilidade1(j.getClasse(), i);
-                        mensagem = j.getNome() + " recebeu " + danoi + " de dano!\n" + i.getNome() + " recebeu " + valorj + " de dano!";
-                    }
-                    acao = true;
-                } else {
-                    mensagem = "[!] MP insuficiente para usar esta habilidade!";
-                }
-            }
-        } else if (opcao == 2) {
-            if (j.getClasse() == 1) {
-                if (j.getMP() >= 6) {
-                    int danoOriginal = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-                    danoi = i.atkEspecial(turno) ? i.getATK() : i.getATK() / 4;
-                    int danoBloqueado = danoOriginal - danoi;
-
-                    j.receberDano(danoi);
-                    if (!j.Vivo()) {
-                        mensagem = j.getNome() + " defendeu " + danoBloqueado + " de dano e recebeu " + danoi + " de dano!";
-                        finalizarAcao(false);
-                        return;
-                    }
-                    i.receberDano(j.getATK());
-                    valorj = j.getATK();
-                    j.perdeMP(6);
-                    mensagem = j.getNome() + " defendeu " + danoBloqueado + " de dano e recebeu " + danoi + " de dano!\n" + i.getNome() + " recebeu " + valorj + " de dano!";
-                    acao = true;
-                } else {
-                    mensagem = "[!] MP insuficiente para usar esta habilidade!";
-                }
-            } else if (j.getClasse() == 2) {
-                if (j.getMP() >= 6) {
-                    j.habilidade2(j.getClasse(), i);
-                    valorj = (int) (j.getATK() * 1.5);
-                    mensagem = i.getNome() + " recebeu " + valorj + " de dano e perdeu o turno!";
-                    hab1L--;
-                    acao = true;
-                } else {
-                    mensagem = "[!] MP insuficiente para usar esta habilidade!";
-                }
-            } else if (j.getClasse() == 3) {
-                if (j.getMP() < 10) {
-                    mensagem = "[!] MP insuficiente para usar esta habilidade!";
-                } else if (j.getHP() >= j.getHPMax()) {
-                    mensagem = "[!] Não é possível usar Cura Básica pois a vida já está cheia!";
-                } else {
-                    int qtdCura = 20;
-                    danoi = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-                    if (j.getVelocidade() >= i.getVelocidade()) {
-                        j.habilidade2(j.getClasse(), i);
-                        j.receberDano(danoi);
-                        mensagem = j.getNome() + " curou " + qtdCura + " de HP!\n" + j.getNome() + " recebeu " + danoi + " de dano!";
-                    } else {
-                        j.receberDano(danoi);
-                        if (!j.Vivo()) {
-                            mensagem = j.getNome() + " recebeu " + danoi + " de dano!";
-                            finalizarAcao(false);
-                            return;
-                        }
-                        j.habilidade2(j.getClasse(), i);
-                        mensagem = j.getNome() + " recebeu " + danoi + " de dano!\n" + j.getNome() + " curou " + qtdCura + " de HP!";
-                    }
-                    acao = true;
-                }
-            }
-        } else if (opcao == 3) {
-            if (progresso >= 2) {
-                if (j.getClasse() == 1) {
-                    if (j.getMP() >= 8) {
-                        if (hab3G <= 0) {
-                            hab3G = 5;
-                            j.perdeMP(8);
-                            danoi = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-                            j.receberDano(danoi);
-                            mensagem = "Grito de Guerra ativado! O ATK foi aumentado em +5 por 3 turnos.\n" + j.getNome() + " recebeu " + danoi + " de dano!";
-                            acao = true;
-                        } else {
-                            mensagem = "[!] Habilidade indisponível no momento!";
-                        }
-                    } else {
-                        mensagem = "[!] MP insuficiente para usar esta habilidade!";
-                    }
-                } else if (j.getClasse() == 2) {
-                    if (j.getMP() >= 8) {
-                        valorj = j.getATK();
-                        if (j.getVelocidade() >= i.getVelocidade() || hab1L == 1) {
-                            j.habilidade3(j.getClasse(), i);
-                            if (!i.Vivo()) {
-                                mensagem = j.getNome() + " curou " + valorj + " de HP e " + i.getNome() + " recebeu " + valorj + " de dano!";
-                                finalizarAcao(false);
-                                return;
-                            }
-                            if (hab1L == 1) {
-                                mensagem = j.getNome() + " curou " + valorj + " de HP e " + i.getNome() + " recebeu " + valorj + " de dano!";
-                                hab1L--;
-                                finalizarAcao(false);
-                                return;
-                            }
-                            danoi = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-                            j.receberDano(danoi);
-                            mensagem = j.getNome() + " curou " + valorj + " de HP e " + i.getNome() + " recebeu " + valorj + " de dano!\n" + j.getNome() + " recebeu " + danoi + " de dano!";
-                        } else {
-                            danoi = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-                            j.receberDano(danoi);
-                            if (!j.Vivo()) {
-                                mensagem = j.getNome() + " recebeu " + danoi + " de dano!";
-                                finalizarAcao(false);
-                                return;
-                            }
-                            j.habilidade3(j.getClasse(), i);
-                            mensagem = j.getNome() + " recebeu " + danoi + " de dano!\n" + j.getNome() + " curou " + valorj + " de HP e " + i.getNome() + " recebeu " + valorj + " de dano!";
-                        }
-                        acao = true;
-                    } else {
-                        mensagem = "[!] MP insuficiente para usar esta habilidade!";
-                    }
-                } else if (j.getClasse() == 3) {
-                    valorj = (int) (j.getATK() * 0.5);
-                    if (j.getVelocidade() >= i.getVelocidade()) {
-                        j.habilidade3(j.getClasse(), i);
-                        if (!i.Vivo()) {
-                            mensagem = j.getNome() + " recuperou 15 de MP e " + i.getNome() + " recebeu " + valorj + " de dano!";
-                            finalizarAcao(false);
-                            return;
-                        }
-                        danoi = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-                        j.receberDano(danoi);
-                        mensagem = j.getNome() + " recuperou 15 de MP e " + i.getNome() + " recebeu " + valorj + " de dano!\n" + j.getNome() + " recebeu " + danoi + " de dano!";
-                    } else {
-                        danoi = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-                        j.receberDano(danoi);
-                        if (!j.Vivo()) {
-                            mensagem = j.getNome() + " recebeu " + danoi + " de dano!";
-                            finalizarAcao(false);
-                            return;
-                        }
-                        j.habilidade3(j.getClasse(), i);
-                        mensagem = j.getNome() + " recebeu " + danoi + " de dano!\n" + j.getNome() + " recuperou 15 de MP e " + i.getNome() + " recebeu " + valorj + " de dano!";
-                    }
-                    acao = true;
-                }
-            } else {
-                mensagem = "[!] Habilidade 3 bloqueada! Derrote o Boss 1 para desbloquear.";
-            }
-        } else if (opcao == 4) {
-            if (progresso >= 5) {
-                int custoMp = (j.getClasse() == 1) ? 15 : (j.getClasse() == 2 ? 14 : 20);
-                if (j.getMP() >= custoMp) {
-                    valorj = (j.getClasse() == 1) ? (int) (j.getATK() * 2.5) : j.getATK() * 3;
-                    String textoCura = (j.getClasse() == 1) ? "\n" + j.getNome() + " curou " + j.getATK() + " de HP!" : "";
-
-                    if (j.getVelocidade() >= i.getVelocidade() || (j.getClasse() == 2 && hab1L == 1)) {
-                        j.habilidade4(j.getClasse(), i);
-                        if (!i.Vivo()) {
-                            mensagem = i.getNome() + " recebeu " + valorj + " de dano!" + textoCura;
-                            finalizarAcao(false);
-                            return;
-                        }
-                        if (j.getClasse() == 2 && hab1L == 1) {
-                            mensagem = i.getNome() + " recebeu " + valorj + " de dano!" + textoCura;
-                            hab1L--;
-                            finalizarAcao(false);
-                            return;
-                        }
-                        danoi = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-                        j.receberDano(danoi);
-                        mensagem = i.getNome() + " recebeu " + valorj + " de dano!" + textoCura + "\n" + j.getNome() + " recebeu " + danoi + " de dano!";
-                    } else {
-                        danoi = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-                        j.receberDano(danoi);
-                        if (!j.Vivo()) {
-                            mensagem = j.getNome() + " recebeu " + danoi + " de dano!";
-                            finalizarAcao(false);
-                            return;
-                        }
-                        j.habilidade4(j.getClasse(), i);
-                        mensagem = j.getNome() + " recebeu " + danoi + " de dano!\n" + i.getNome() + " recebeu " + valorj + " de dano!" + textoCura;
-                    }
-                    acao = true;
-                } else {
-                    mensagem = "[!] MP insuficiente para usar esta habilidade!";
-                }
-            } else {
-                mensagem = "[!] Habilidade 4 bloqueada! Derrote o Boss 2 para desbloquear.";
-            }
-        }
-        finalizarAcao(acao);
-    }
-
-    public void usarItem(int opcao) {
-        verificarBuffGuerreiroInicio();
-        int danoi;
-        boolean acao = false;
-
-        if (opcao == 1) {
-            if (!j.verificaPocHP()) {
-                mensagem = "[!] Não possui Poções de HP!";
-            } else if (j.getHP() >= j.getHPMax()) {
-                mensagem = "[!] Não é possível usar a Poção de HP pois a vida já está cheia!";
-            } else {
-                int curaPocao = 40;
-                if (j.getVelocidade() >= i.getVelocidade() || hab1L == 1) {
-                    j.usaPocHP();
-                    if (hab1L == 1) {
-                        mensagem = j.getNome() + " usou Poção de HP e curou " + curaPocao + " de HP!";
-                        hab1L--;
-                        finalizarAcao(false);
-                        return;
-                    }
-                    danoi = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-                    j.receberDano(danoi);
-                    mensagem = j.getNome() + " usou Poção de HP e curou " + curaPocao + " de HP!\n" + j.getNome() + " recebeu " + danoi + " de dano!";
-                } else {
-                    danoi = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-                    j.receberDano(danoi);
-                    if (!j.Vivo()) {
-                        mensagem = j.getNome() + " recebeu " + danoi + " de dano!";
-                        finalizarAcao(false);
-                        return;
-                    }
-                    j.usaPocHP();
-                    mensagem = j.getNome() + " recebeu " + danoi + " de dano!\n" + j.getNome() + " usou Poção de HP e curou " + curaPocao + " de HP!";
-                }
-                acao = true;
-            }
-        } else if (opcao == 2) {
-            if (!j.verificaPocMP()) {
-                mensagem = "[!] Não possui Poções de MP!";
-            } else if (j.getMP() >= j.getMPMax()) {
-                mensagem = "[!] Não é possível usar a Poção de MP pois a mana já está cheia!";
-            } else {
-                int mpPocao = 25;
-                if (j.getVelocidade() >= i.getVelocidade() || hab1L == 1) {
-                    j.usaPocMP();
-                    if (hab1L == 1) {
-                        mensagem = j.getNome() + " usou Poção de MP e recuperou " + mpPocao + " de MP!";
-                        hab1L--;
-                        finalizarAcao(false);
-                        return;
-                    }
-                    danoi = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-                    j.receberDano(danoi);
-                    mensagem = j.getNome() + " usou Poção de MP e recuperou " + mpPocao + " de MP!\n" + j.getNome() + " recebeu " + danoi + " de dano!";
-                } else {
-                    danoi = i.atkEspecial(turno) ? i.getATK() * 2 : i.getATK();
-                    j.receberDano(danoi);
-                    if (!j.Vivo()) {
-                        mensagem = j.getNome() + " recebeu " + danoi + " de dano!";
-                        finalizarAcao(false);
-                        return;
-                    }
-                    j.usaPocMP();
-                    mensagem = j.getNome() + " recebeu " + danoi + " de dano!\n" + j.getNome() + " usou Poção de MP e recuperou " + mpPocao + " de MP!";
-                }
-                acao = true;
-            }
-        } else if (opcao == 3) {
-            if (j.verificaBomba()) {
-                j.usaBomba();
-                i.receberDano(25);
-                mensagem = j.getNome() + " usou Bomba!\n" + i.getNome() + " recebeu 25 de dano da Bomba!";
-                hab1L--;
-                acao = true;
-            } else {
-                mensagem = "[!] Não possui Bombas!";
-            }
-        }
-        finalizarAcao(acao);
-    }
-
-    public int getTurno() { return turno; }
+    @Override public Inimigo getInimigo() { return i; }
+    @Override public int getTurno() { return turno; }
     public String getMensagem() { return mensagem; }
-
-    public static String[] getNomesHabilidades(int classe) {
-        if (classe == 1) return new String[]{"Golpe Pesado (5 MP)", "Defesa Ferro (6 MP)", "Grito Guerra (8 MP)", "Inv Final (15 MP)"};
-        if (classe == 2) return new String[]{"Ataque Duplo (5 MP)", "Golpe Sujo (6 MP)", "Roubo de Vida (8 MP)", "Atq Furtivo (14 MP)"};
-        return new String[]{"Bola de Fogo (8 MP)", "Cura Básica (10 MP)", "Dreno Alma (0 MP)", "Meteoro (20 MP)"};
-    }
 
     public static String[] getNomesItens(Jogador j) {
         return new String[]{
-            "Poção HP (+40 HP) [" + j.getPocaoHP() + "]",
-            "Poção MP (+25 MP) [" + j.getPocaoMP() + "]",
-            "Bomba (25 Dano) [" + j.getBomba() + "]"
+            "Poção HP (+" + Jogador.CURA_POCAO_HP + " HP) [" + j.getPocaoHP() + "]",
+            "Poção MP (+" + Jogador.MP_POCAO_MP + " MP) [" + j.getPocaoMP() + "]",
+            "Bomba (" + Jogador.DANO_BOMBA + " Dano) [" + j.getBomba() + "]"
         };
     }
 }
